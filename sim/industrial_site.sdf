@@ -1,0 +1,184 @@
+<?xml version="1.0" ?>
+<sdf version="1.8">
+  <world name="industrial_site">
+    <physics name="1ms" type="ignored">
+      <max_step_size>0.004</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
+    <plugin filename="gz-sim-magnetometer-system" name="gz::sim::systems::Magnetometer"/>
+    <plugin filename="gz-sim-air-pressure-system" name="gz::sim::systems::AirPressure"/>
+    <plugin filename="gz-sim-navsat-system" name="gz::sim::systems::NavSat"/>
+
+    <gui fullscreen="0">
+      <camera name="user_camera">
+        <pose>-42 -42 38 0 0.65 0.78</pose>
+      </camera>
+    </gui>
+
+    <spherical_coordinates>
+      <surface_model>EARTH_WGS84</surface_model>
+      <world_frame_orientation>ENU</world_frame_orientation>
+      <latitude_deg>47.397971057728974</latitude_deg>
+      <longitude_deg>8.546163739800146</longitude_deg>
+      <elevation>0</elevation>
+    </spherical_coordinates>
+
+    <light type="directional" name="sun">
+      <cast_shadows>false</cast_shadows>
+      <pose>0 0 30 0 0 0</pose>
+      <diffuse>0.9 0.9 0.9 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <direction>-0.5 0.1 -0.9</direction>
+    </light>
+
+    <!-- Terreno base -->
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry><plane><normal>0 0 1</normal><size>200 200</size></plane></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><plane><normal>0 0 1</normal><size>200 200</size></plane></geometry>
+          <material>
+            <ambient>0.32 0.35 0.32 1</ambient>
+            <diffuse>0.32 0.35 0.32 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Perimetro Rettangolare Esterno Arancione (-35m <= x,y <= +35m, z=0.6m) -->
+    <model name="geofence_north">
+      <static>true</static>
+      <pose>0 35 0.6 0 0 0</pose>
+      <link name="link">
+        <visual name="vis">
+          <geometry><box><size>70.6 0.6 0.6</size></box></geometry>
+          <material>
+            <ambient>1.0 0.45 0.0 1</ambient>
+            <diffuse>1.0 0.45 0.0 1</diffuse>
+            <emissive>0.8 0.35 0.0 1</emissive>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="geofence_south">
+      <static>true</static>
+      <pose>0 -35 0.6 0 0 0</pose>
+      <link name="link">
+        <visual name="vis">
+          <geometry><box><size>70.6 0.6 0.6</size></box></geometry>
+          <material>
+            <ambient>1.0 0.45 0.0 1</ambient>
+            <diffuse>1.0 0.45 0.0 1</diffuse>
+            <emissive>0.8 0.35 0.0 1</emissive>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="geofence_east">
+      <static>true</static>
+      <pose>35 0 0.6 0 0 0</pose>
+      <link name="link">
+        <visual name="vis">
+          <geometry><box><size>0.6 70.6 0.6</size></box></geometry>
+          <material>
+            <ambient>1.0 0.45 0.0 1</ambient>
+            <diffuse>1.0 0.45 0.0 1</diffuse>
+            <emissive>0.8 0.35 0.0 1</emissive>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <model name="geofence_west">
+      <static>true</static>
+      <pose>-35 0 0.6 0 0 0</pose>
+      <link name="link">
+        <visual name="vis">
+          <geometry><box><size>0.6 70.6 0.6</size></box></geometry>
+          <material>
+            <ambient>1.0 0.45 0.0 1</ambient>
+            <diffuse>1.0 0.45 0.0 1</diffuse>
+            <emissive>0.8 0.35 0.0 1</emissive>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Edificio A (Nord-Est: x=15, y=15, altezza=8m) -->
+    <model name="building_A">
+      <static>true</static>
+      <pose>15 15 4 0 0 0</pose>
+      <link name="link">
+        <collision name="col"><geometry><box><size>6 6 8</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>6 6 8</size></box></geometry>
+          <material>
+            <ambient>0.2 0.4 0.8 1</ambient>
+            <diffuse>0.2 0.4 0.8 1</diffuse>
+            <emissive>0.05 0.1 0.25 1</emissive>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Edificio B (Nord-Ovest: x=-15, y=20, altezza=10m) -->
+    <model name="building_B">
+      <static>true</static>
+      <pose>-15 20 5 0 0 0</pose>
+      <link name="link">
+        <collision name="col"><geometry><box><size>8 5 10</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>8 5 10</size></box></geometry>
+          <material>
+            <ambient>0.2 0.65 0.4 1</ambient>
+            <diffuse>0.2 0.65 0.4 1</diffuse>
+            <emissive>0.05 0.2 0.1 1</emissive>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Edificio C (Sud-Est: x=20, y=-15, altezza=6m) -->
+    <model name="building_C">
+      <static>true</static>
+      <pose>20 -15 3 0 0 0</pose>
+      <link name="link">
+        <collision name="col"><geometry><box><size>5 5 6</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>5 5 6</size></box></geometry>
+          <material>
+            <ambient>0.75 0.5 0.15 1</ambient>
+            <diffuse>0.75 0.5 0.15 1</diffuse>
+            <emissive>0.2 0.12 0.02 1</emissive>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- Zona Interdetta / No-Fly Zone visiva (centro x=0, y=18, raggio=6m) -->
+    <model name="no_fly_zone_marker">
+      <static>true</static>
+      <pose>0 18 7.5 0 0 0</pose>
+      <link name="link">
+        <visual name="vis">
+          <geometry><cylinder><radius>6</radius><length>15</length></cylinder></geometry>
+          <material>
+            <ambient>0.85 0.1 0.1 0.4</ambient>
+            <diffuse>0.85 0.1 0.1 0.4</diffuse>
+            <emissive>0.4 0.05 0.05 0.4</emissive>
+          </material>
+        </visual>
+      </link>
+    </model>
+  </world>
+</sdf>
