@@ -142,3 +142,46 @@ class SafetyController:
         return SafetyDecision(
             True, "APPROVED", f"Waypoint ({x:.1f}, {y:.1f}, {alt_m:.1f}m) valido."
         )
+
+    def validate_trajectory(
+        self,
+        start_x: float,
+        start_y: float,
+        target_x: float,
+        target_y: float,
+        alt_m: float,
+        battery_pct: float,
+        step_m: float = 0.5,
+    ) -> SafetyDecision:
+        """Valida il waypoint target e campiona il segmento rettilineo da start a target."""
+        if step_m <= 0:
+            raise ValueError("step_m deve essere strettamente positivo.")
+
+        target_decision = self.validate_waypoint(target_x, target_y, alt_m, battery_pct)
+        if not target_decision.approved:
+            return target_decision
+
+        dx = target_x - start_x
+        dy = target_y - start_y
+        distance = math.hypot(dx, dy)
+        if distance == 0.0:
+            return target_decision
+
+        num_steps = max(1, math.ceil(distance / step_m))
+        for i in range(1, num_steps):
+            t = i / num_steps
+            sample_x = start_x + dx * t
+            sample_y = start_y + dy * t
+            decision = self.validate_waypoint(sample_x, sample_y, alt_m, battery_pct)
+            if not decision.approved:
+                return SafetyDecision(
+                    False,
+                    decision.reason_code,
+                    f"Traiettoria bloccata al punto intermedio ({sample_x:.1f}, {sample_y:.1f}): {decision.message}",
+                )
+
+        return SafetyDecision(
+            True,
+            "APPROVED",
+            f"Traiettoria da ({start_x:.1f}, {start_y:.1f}) a ({target_x:.1f}, {target_y:.1f}, {alt_m:.1f}m) valida.",
+        )
