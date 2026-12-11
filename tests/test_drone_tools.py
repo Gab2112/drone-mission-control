@@ -563,3 +563,49 @@ class TestLiveModeWithMockedMavsdk:
                 await ctrl.shutdown()
 
         asyncio.run(scenario())
+
+    def test_live_mode_single_connection_with_failsafe_monitor_enabled(self, monkeypatch):
+        created_systems = 0
+        fake_system = _FakeMavsdkSystem()
+        orig_connect = fake_system.connect
+
+        async def slow_connect(system_address: str):
+            await asyncio.sleep(0.05)
+            await orig_connect(system_address)
+
+        fake_system.connect = slow_connect
+
+        def system_factory():
+            nonlocal created_systems
+            created_systems += 1
+            return fake_system
+
+        fake_mavsdk = ModuleType("mavsdk")
+        fake_mavsdk.System = system_factory
+        fake_mavsdk_telemetry = ModuleType("mavsdk.telemetry")
+        fake_mavsdk_telemetry.LandedState = SimpleNamespace(ON_GROUND="ON_GROUND")
+
+        monkeypatch.setitem(sys.modules, "mavsdk", fake_mavsdk)
+        monkeypatch.setitem(sys.modules, "mavsdk.telemetry", fake_mavsdk_telemetry)
+        monkeypatch.setenv("SIM_MODE", "live")
+        ctrl = drone_tools.reset_controller(
+            sim_mode="live",
+            enable_failsafe_monitor=True,
+            failsafe_poll_interval_s=0.01,
+            system_address="udpin://0.0.0.0:14540",
+        )
+
+        async def scenario():
+            try:
+                status_res, tel_res = await asyncio.gather(
+                    drone_tools.get_drone_status(),
+                    drone_tools.get_telemetry(),
+                )
+                assert status_res["approved"] is True
+                assert tel_res["approved"] is True
+                assert created_systems == 1
+                assert len(fake_system.connected_addresses) == 1
+            finally:
+                await ctrl.shutdown()
+
+        asyncio.run(scenario())

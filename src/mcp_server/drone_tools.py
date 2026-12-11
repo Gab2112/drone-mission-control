@@ -45,6 +45,13 @@ async def _anext_with_timeout(stream: Any, timeout_s: float) -> Any:
         return await asyncio.wait_for(anext(iterator), timeout=timeout_s)
     except StopAsyncIteration as exc:
         raise TimeoutError("Stream di telemetria MAVSDK terminato senza dati.") from exc
+    finally:
+        aclose = getattr(iterator, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
 
 
 @dataclass
@@ -152,6 +159,17 @@ def _resolve_sim_mode(sim_mode: str | None = None) -> str:
     return mode
 
 
+def _resolve_system_address(system_address: str | None = None) -> str:
+    raw = (
+        system_address
+        if system_address is not None
+        else os.getenv("PX4_CONNECTION_URL", DEFAULT_SYSTEM_ADDRESS)
+    ).strip()
+    if raw.startswith("udp://:"):
+        return "udpin://0.0.0.0:" + raw.split("udp://:", 1)[1]
+    return raw or DEFAULT_SYSTEM_ADDRESS
+
+
 class DroneMissionController:
     """Gestore dual-mode (mock | live) asincrono protetto da SafetyController e failsafe deterministico."""
 
@@ -159,7 +177,7 @@ class DroneMissionController:
         self,
         sim_mode: str | None = None,
         safety: SafetyController | None = None,
-        system_address: str = DEFAULT_SYSTEM_ADDRESS,
+        system_address: str | None = None,
         mock_step_delay_s: float = 0.02,
         mock_speed_mps: float = 10.0,
         takeoff_timeout_s: float = 25.0,
@@ -167,7 +185,7 @@ class DroneMissionController:
         land_timeout_s: float = 30.0,
         telemetry_timeout_s: float = 2.0,
         max_telemetry_age_s: float | None = None,
-        failsafe_poll_interval_s: float = 0.1,
+        failsafe_poll_interval_s: float | None = None,
         enable_failsafe_monitor: bool = True,
     ) -> None:
         self.sim_mode = _resolve_sim_mode(sim_mode)
@@ -177,7 +195,7 @@ class DroneMissionController:
                 self.safety.max_telemetry_age_s = max_telemetry_age_s
         else:
             self.safety = SafetyController(max_telemetry_age_s=max_telemetry_age_s)
-        self.system_address = system_address
+        self.system_address = _resolve_system_address(system_address)
         self.mock_step_delay_s = mock_step_delay_s
         self.mock_speed_mps = mock_speed_mps
         self.takeoff_timeout_s = takeoff_timeout_s
@@ -185,10 +203,15 @@ class DroneMissionController:
         self.land_timeout_s = land_timeout_s
         self.telemetry_timeout_s = telemetry_timeout_s
         self.max_telemetry_age_s = self.safety.max_telemetry_age_s
-        self.failsafe_poll_interval_s = failsafe_poll_interval_s
+        self.failsafe_poll_interval_s = (
+            failsafe_poll_interval_s
+            if failsafe_poll_interval_s is not None
+            else (0.5 if self.sim_mode == "live" else 0.1)
+        )
         self.enable_failsafe_monitor = enable_failsafe_monitor
 
         self._state_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
         self._failsafe_eval_lock = asyncio.Lock()
 
         # Stato simulato per modalità mock
@@ -201,6 +224,8 @@ class DroneMissionController:
         self._home_lat: float | None = None
         self._home_lon: float | None = None
         self._home_abs_alt: float | None = None
+        self._last_live_battery_pct: float = 100.0
+        self._last_live_armed: bool = False
 
         # Tracciamento operazioni asincrone
         self._operations: dict[str, OperationRecord] = {}
@@ -341,49 +366,72 @@ class DroneMissionController:
                 pass
             self._active_task = None
 
+        if self._drone is not None:
+            stop_fn = getattr(self._drone, "_stop_mavsdk_server", None)
+            if callable(stop_fn):
+                try:
+                    stop_fn()
+                except Exception:
+                    pass
+            self._drone = None
+            self._connected = False
+
     async def _ensure_live_connected(self) -> None:
         if self._connected and self._drone is not None:
             return
 
-        from mavsdk import System
+        async with self._connect_lock:
+            if self._connected and self._drone is not None:
+                return
 
-        drone = System()
-        await drone.connect(system_address=self.system_address)
+            from mavsdk import System
 
-        async for state in drone.core.connection_state():
-            if state.is_connected:
-                break
+            drone = System()
+            try:
+                await drone.connect(system_address=self.system_address)
 
-        async for health in drone.telemetry.health():
-            if (
-                health.is_global_position_ok
-                and health.is_home_position_ok
-                and health.is_armable
-            ):
-                break
+                async for state in drone.core.connection_state():
+                    if state.is_connected:
+                        break
 
-        home_lat: float | None = None
-        home_lon: float | None = None
-        home_abs_alt: float | None = None
+                async for health in drone.telemetry.health():
+                    if (
+                        health.is_global_position_ok
+                        and health.is_home_position_ok
+                        and health.is_armable
+                    ):
+                        break
 
-        async for home in drone.telemetry.home():
-            home_lat = float(home.latitude_deg)
-            home_lon = float(home.longitude_deg)
-            home_abs_alt = float(home.absolute_altitude_m)
-            break
+                home_lat: float | None = None
+                home_lon: float | None = None
+                home_abs_alt: float | None = None
 
-        if home_lat is None or home_lon is None or home_abs_alt is None:
-            async for pos in drone.telemetry.position():
-                home_lat = float(pos.latitude_deg)
-                home_lon = float(pos.longitude_deg)
-                home_abs_alt = float(pos.absolute_altitude_m)
-                break
+                async for home in drone.telemetry.home():
+                    home_lat = float(home.latitude_deg)
+                    home_lon = float(home.longitude_deg)
+                    home_abs_alt = float(home.absolute_altitude_m)
+                    break
 
-        self._drone = drone
-        self._home_lat = home_lat
-        self._home_lon = home_lon
-        self._home_abs_alt = home_abs_alt
-        self._connected = True
+                if home_lat is None or home_lon is None or home_abs_alt is None:
+                    async for pos in drone.telemetry.position():
+                        home_lat = float(pos.latitude_deg)
+                        home_lon = float(pos.longitude_deg)
+                        home_abs_alt = float(pos.absolute_altitude_m)
+                        break
+
+                self._drone = drone
+                self._home_lat = home_lat
+                self._home_lon = home_lon
+                self._home_abs_alt = home_abs_alt
+                self._connected = True
+            except Exception:
+                stop_fn = getattr(drone, "_stop_mavsdk_server", None)
+                if callable(stop_fn):
+                    try:
+                        stop_fn()
+                    except Exception:
+                        pass
+                raise
 
     async def _read_state(self) -> DroneState:
         if self.sim_mode == "mock":
@@ -416,12 +464,27 @@ class DroneMissionController:
         pos = await _anext_with_timeout(
             self._drone.telemetry.position(), self.telemetry_timeout_s
         )
-        batt = await _anext_with_timeout(
-            self._drone.telemetry.battery(), self.telemetry_timeout_s
-        )
-        armed_val = await _anext_with_timeout(
-            self._drone.telemetry.armed(), self.telemetry_timeout_s
-        )
+        sub_timeout = min(self.telemetry_timeout_s, 1.0)
+        battery_pct = self._last_live_battery_pct
+        try:
+            batt = await _anext_with_timeout(
+                self._drone.telemetry.battery(), sub_timeout
+            )
+            if batt is not None and not math.isnan(float(batt.remaining_percent)):
+                battery_pct = float(batt.remaining_percent)
+                self._last_live_battery_pct = battery_pct
+        except TimeoutError:
+            pass
+
+        is_armed = self._last_live_armed
+        try:
+            armed_val = await _anext_with_timeout(
+                self._drone.telemetry.armed(), sub_timeout
+            )
+            is_armed = bool(armed_val)
+            self._last_live_armed = is_armed
+        except TimeoutError:
+            pass
 
         x, y = SafetyController.gps_to_local_xy(
             float(pos.latitude_deg),
@@ -429,15 +492,12 @@ class DroneMissionController:
             self._home_lat,
             self._home_lon,
         )
-        battery_pct = 100.0
-        if batt is not None and not math.isnan(float(batt.remaining_percent)):
-            battery_pct = float(batt.remaining_percent)
 
         return DroneState(
             x=x,
             y=y,
             altitude_m=float(pos.relative_altitude_m),
-            is_armed=bool(armed_val),
+            is_armed=is_armed,
             battery_pct=battery_pct,
             timestamp_utc=_utc_now_iso(),
             monotonic_ts=time.monotonic(),
@@ -882,6 +942,9 @@ class DroneMissionController:
 
     async def check_failsafe_once(self) -> dict[str, Any] | None:
         """Valuta in modo deterministico lo stato del drone e attiva i failsafe senza attendere l'LLM."""
+        if self.sim_mode == "live" and not self._connected:
+            return None
+
         async with self._failsafe_eval_lock:
             # Se il failsafe ha completato l'atterraggio e il drone è al suolo disarmato, resetta il flag attivo
             if self._failsafe_active and self._failsafe_operation_id is None:
@@ -1530,7 +1593,7 @@ def get_controller() -> DroneMissionController:
 def reset_controller(
     sim_mode: str | None = None,
     safety: SafetyController | None = None,
-    system_address: str = DEFAULT_SYSTEM_ADDRESS,
+    system_address: str | None = None,
     **kwargs: Any,
 ) -> DroneMissionController:
     """Reinizializza il controller globale (utile per test e reset missione)."""
