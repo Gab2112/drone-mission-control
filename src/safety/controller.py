@@ -32,8 +32,18 @@ class SafetyDecision:
     message: str
 
 
+@dataclass(frozen=True)
+class FailsafeDecision:
+    triggered: bool
+    reason_code: str
+    action: str  # "none" | "hold" | "return_to_base" | "land"
+    message: str
+    severity: str = "info"  # "info" | "warning" | "critical"
+    safe_altitude_m: float | None = None
+
+
 class SafetyController:
-    """Validatore deterministico pre-esecuzione sincronizzato con sim/industrial_site.sdf."""
+    """Validatore deterministico pre-esecuzione e motore failsafe sincronizzato con sim/industrial_site.sdf."""
 
     def __init__(
         self,
@@ -43,6 +53,9 @@ class SafetyController:
         max_alt: float | None = None,
         min_battery_pct: float | None = None,
         safety_margin_m: float = 1.5,
+        critical_battery_pct: float | None = None,
+        max_telemetry_age_s: float | None = None,
+        default_rtb_altitude_m: float = 6.0,
     ):
         self.max_x = max_x if max_x is not None else float(os.getenv("GEOFENCE_MAX_X_M", 35.0))
         self.max_y = max_y if max_y is not None else float(os.getenv("GEOFENCE_MAX_Y_M", 35.0))
@@ -54,6 +67,17 @@ class SafetyController:
             else float(os.getenv("MIN_BATTERY_PCT", 20.0))
         )
         self.safety_margin_m = safety_margin_m
+        self.critical_battery_pct = (
+            critical_battery_pct
+            if critical_battery_pct is not None
+            else min(self.min_battery_pct, float(os.getenv("CRITICAL_BATTERY_PCT", 10.0)))
+        )
+        self.max_telemetry_age_s = (
+            max_telemetry_age_s
+            if max_telemetry_age_s is not None
+            else float(os.getenv("MAX_TELEMETRY_AGE_S", 2.0))
+        )
+        self.default_rtb_altitude_m = default_rtb_altitude_m
 
         # Coordinate identiche a sim/industrial_site.sdf
         self.no_fly_zones: List[NoFlyZone] = [
@@ -89,9 +113,147 @@ class SafetyController:
         )
         return lat, lon
 
-    def validate_waypoint(
-        self, x: float, y: float, alt_m: float, battery_pct: float
+    @staticmethod
+    def _check_finite(**values: float) -> SafetyDecision | None:
+        invalid = [k for k, v in values.items() if not isinstance(v, (int, float)) or not math.isfinite(v)]
+        if invalid:
+            return SafetyDecision(
+                False,
+                "INVALID_COORDINATES",
+                f"Valori numerici non validi o non finiti per: {', '.join(invalid)}.",
+            )
+        return None
+
+    @staticmethod
+    def _segment_intersects_circle_2d(
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+        cx: float,
+        cy: float,
+        radius: float,
+    ) -> Tuple[bool, float, float, float]:
+        """Verifica analiticamente se il segmento 2D interseca il cerchio aperto di raggio `radius`."""
+        dx = x2 - x1
+        dy = y2 - y1
+        len_sq = dx * dx + dy * dy
+        if len_sq == 0.0:
+            t = 0.0
+        else:
+            t = max(0.0, min(1.0, ((cx - x1) * dx + (cy - y1) * dy) / len_sq))
+        px = x1 + t * dx
+        py = y1 + t * dy
+        dist = math.hypot(px - cx, py - cy)
+        return dist < radius, t, px, py
+
+    @staticmethod
+    def _segment_intersects_building_3d(
+        x1: float,
+        y1: float,
+        z1: float,
+        x2: float,
+        y2: float,
+        z2: float,
+        building: BuildingObstacle,
+        margin: float,
+    ) -> Tuple[bool, float, float, float, float]:
+        """Intersezione analitica segmento 3D contro AABB edificio espanso dal margine (slab Kay-Kajiya)."""
+        min_x = building.center_x - building.half_x - margin
+        max_x = building.center_x + building.half_x + margin
+        min_y = building.center_y - building.half_y - margin
+        max_y = building.center_y + building.half_y + margin
+        max_z = building.height_m + margin
+
+        dx = x2 - x1
+        dy = y2 - y1
+        dz = z2 - z1
+
+        t_min = 0.0
+        t_max = 1.0
+
+        for start, delta, low, high in (
+            (x1, dx, min_x, max_x),
+            (y1, dy, min_y, max_y),
+        ):
+            if abs(delta) < 1e-12:
+                if start < low or start > high:
+                    return False, 0.0, x1, y1, z1
+            else:
+                inv = 1.0 / delta
+                t1 = (low - start) * inv
+                t2 = (high - start) * inv
+                if t1 > t2:
+                    t1, t2 = t2, t1
+                t_min = max(t_min, t1)
+                t_max = min(t_max, t2)
+                if t_min > t_max:
+                    return False, 0.0, x1, y1, z1
+
+        # Edificio occupa z <= max_z (dal suolo fino a height_m + margin)
+        if abs(dz) < 1e-12:
+            if z1 > max_z:
+                return False, 0.0, x1, y1, z1
+        else:
+            t_hit = (max_z - z1) / dz
+            if dz > 0.0:
+                t_max = min(t_max, t_hit)
+            else:
+                t_min = max(t_min, t_hit)
+            if t_min > t_max:
+                return False, 0.0, x1, y1, z1
+
+        hit_x = x1 + t_min * dx
+        hit_y = y1 + t_min * dy
+        hit_z = z1 + t_min * dz
+        return True, t_min, hit_x, hit_y, hit_z
+
+    def validate_telemetry_freshness(
+        self, telemetry_age_s: float | None
     ) -> SafetyDecision:
+        """Verifica che la telemetria usata per decisioni di volo sia valida e recente."""
+        if (
+            telemetry_age_s is None
+            or not isinstance(telemetry_age_s, (int, float))
+            or not math.isfinite(telemetry_age_s)
+            or telemetry_age_s < 0.0
+        ):
+            return SafetyDecision(
+                False,
+                "INVALID_TELEMETRY_TIMESTAMP",
+                "Età telemetria assente o non valida.",
+            )
+
+        if telemetry_age_s > self.max_telemetry_age_s:
+            return SafetyDecision(
+                False,
+                "STALE_TELEMETRY",
+                f"Telemetria non fresca ({telemetry_age_s:.2f}s > {self.max_telemetry_age_s:.2f}s).",
+            )
+
+        return SafetyDecision(
+            True,
+            "APPROVED",
+            f"Telemetria fresca ({telemetry_age_s:.2f}s <= {self.max_telemetry_age_s:.2f}s).",
+        )
+
+    def validate_waypoint(
+        self,
+        x: float,
+        y: float,
+        alt_m: float,
+        battery_pct: float,
+        telemetry_age_s: float | None = None,
+    ) -> SafetyDecision:
+        finite_err = self._check_finite(x=x, y=y, alt_m=alt_m, battery_pct=battery_pct)
+        if finite_err is not None:
+            return finite_err
+
+        if telemetry_age_s is not None:
+            fresh_decision = self.validate_telemetry_freshness(telemetry_age_s)
+            if not fresh_decision.approved:
+                return fresh_decision
+
         # 1. Controllo batteria residua
         if battery_pct < self.min_battery_pct:
             return SafetyDecision(
@@ -152,36 +314,216 @@ class SafetyController:
         alt_m: float,
         battery_pct: float,
         step_m: float = 0.5,
+        start_alt_m: float | None = None,
+        telemetry_age_s: float | None = None,
     ) -> SafetyDecision:
-        """Valida il waypoint target e campiona il segmento rettilineo da start a target."""
+        """Valida analiticamente il segmento 3D da start a target rispetto a geofence, NFZ ed edifici."""
         if step_m <= 0:
             raise ValueError("step_m deve essere strettamente positivo.")
 
-        target_decision = self.validate_waypoint(target_x, target_y, alt_m, battery_pct)
+        fields_to_check = {
+            "start_x": start_x,
+            "start_y": start_y,
+            "target_x": target_x,
+            "target_y": target_y,
+            "alt_m": alt_m,
+            "battery_pct": battery_pct,
+        }
+        if start_alt_m is not None:
+            fields_to_check["start_alt_m"] = start_alt_m
+
+        finite_err = self._check_finite(**fields_to_check)
+        if finite_err is not None:
+            return finite_err
+
+        target_decision = self.validate_waypoint(
+            target_x, target_y, alt_m, battery_pct, telemetry_age_s=telemetry_age_s
+        )
         if not target_decision.approved:
             return target_decision
 
-        dx = target_x - start_x
-        dy = target_y - start_y
-        distance = math.hypot(dx, dy)
-        if distance == 0.0:
-            return target_decision
+        if abs(start_x) > self.max_x or abs(start_y) > self.max_y:
+            return SafetyDecision(
+                False,
+                "GEOFENCE_VIOLATION",
+                f"Punto di partenza ({start_x:.1f}, {start_y:.1f}) fuori dal geofence [{-self.max_x}, {self.max_x}]m.",
+            )
 
-        num_steps = max(1, math.ceil(distance / step_m))
-        for i in range(1, num_steps):
-            t = i / num_steps
-            sample_x = start_x + dx * t
-            sample_y = start_y + dy * t
-            decision = self.validate_waypoint(sample_x, sample_y, alt_m, battery_pct)
-            if not decision.approved:
+        if start_alt_m is not None and start_alt_m > self.max_alt:
+            return SafetyDecision(
+                False,
+                "ALTITUDE_OUT_OF_BOUNDS",
+                f"Quota iniziale {start_alt_m:.1f}m oltre il limite massimo ({self.max_alt}m).",
+            )
+
+        z1 = float(alt_m) if start_alt_m is None else float(start_alt_m)
+
+        # Intersezione analitica 2D con le No-Fly Zone (cilindri a qualsiasi quota)
+        for nfz in self.no_fly_zones:
+            effective_r = nfz.radius_m + self.safety_margin_m
+            hit, _, hit_x, hit_y = self._segment_intersects_circle_2d(
+                start_x, start_y, target_x, target_y, nfz.center_x, nfz.center_y, effective_r
+            )
+            if hit:
+                dist = math.hypot(hit_x - nfz.center_x, hit_y - nfz.center_y)
                 return SafetyDecision(
                     False,
-                    decision.reason_code,
-                    f"Traiettoria bloccata al punto intermedio ({sample_x:.1f}, {sample_y:.1f}): {decision.message}",
+                    "NO_FLY_ZONE_VIOLATION",
+                    f"Traiettoria bloccata al punto ({hit_x:.1f}, {hit_y:.1f}): "
+                    f"interseca {nfz.name} (distanza {dist:.1f}m < {effective_r:.1f}m).",
+                )
+
+        # Intersezione analitica 3D con gli edifici (inclusa la rampa di salita/discesa z1 -> alt_m)
+        for b in self.buildings:
+            hit, _, hit_x, hit_y, hit_z = self._segment_intersects_building_3d(
+                start_x, start_y, z1, target_x, target_y, alt_m, b, self.safety_margin_m
+            )
+            if hit:
+                return SafetyDecision(
+                    False,
+                    "OBSTACLE_COLLISION_RISK",
+                    f"Traiettoria 3D bloccata in ({hit_x:.1f}, {hit_y:.1f}, {hit_z:.1f}m): "
+                    f"rischio collisione con {b.name} (quota sicura > {b.height_m + self.safety_margin_m:.1f}m).",
                 )
 
         return SafetyDecision(
             True,
             "APPROVED",
-            f"Traiettoria da ({start_x:.1f}, {start_y:.1f}) a ({target_x:.1f}, {target_y:.1f}, {alt_m:.1f}m) valida.",
+            f"Traiettoria da ({start_x:.1f}, {start_y:.1f}, {z1:.1f}m) a ({target_x:.1f}, {target_y:.1f}, {alt_m:.1f}m) valida.",
+        )
+
+    def evaluate_failsafe(
+        self,
+        *,
+        x: float | None,
+        y: float | None,
+        alt_m: float | None,
+        battery_pct: float | None,
+        telemetry_age_s: float | None,
+        is_armed: bool,
+    ) -> FailsafeDecision:
+        """Valuta in modo deterministico se attivare un failsafe autonomo senza attendere l'LLM."""
+        if not is_armed and (
+            alt_m is None or (isinstance(alt_m, (int, float)) and math.isfinite(alt_m) and alt_m <= 0.3)
+        ):
+            return FailsafeDecision(
+                triggered=False,
+                reason_code="OK",
+                action="none",
+                message="Drone al suolo disarmato.",
+                severity="info",
+            )
+
+        if (
+            x is None
+            or y is None
+            or alt_m is None
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (x, y, alt_m))
+        ):
+            return FailsafeDecision(
+                triggered=True,
+                reason_code="TELEMETRY_LOSS",
+                action="land",
+                message="Failsafe perdita telemetria di posizione: atterraggio immediato sul posto.",
+                severity="critical",
+            )
+
+        fresh_decision = self.validate_telemetry_freshness(telemetry_age_s)
+        if not fresh_decision.approved:
+            return FailsafeDecision(
+                triggered=True,
+                reason_code="STALE_TELEMETRY",
+                action="land",
+                message=f"Failsafe telemetria non valida/stantia: {fresh_decision.message}",
+                severity="critical",
+            )
+
+        if abs(x) > self.max_x or abs(y) > self.max_y or alt_m > (self.max_alt + 0.5):
+            return FailsafeDecision(
+                triggered=True,
+                reason_code="GEOFENCE_BREACH_FAILSAFE",
+                action="land",
+                message=(
+                    f"Failsafe violazione geofence a ({x:.1f}, {y:.1f}, {alt_m:.1f}m): "
+                    "atterraggio immediato."
+                ),
+                severity="critical",
+            )
+
+        for nfz in self.no_fly_zones:
+            if math.hypot(x - nfz.center_x, y - nfz.center_y) < nfz.radius_m:
+                return FailsafeDecision(
+                    triggered=True,
+                    reason_code="NFZ_BREACH_FAILSAFE",
+                    action="land",
+                    message=f"Failsafe intrusione in {nfz.name}: atterraggio immediato.",
+                    severity="critical",
+                )
+
+        if battery_pct is not None:
+            if not isinstance(battery_pct, (int, float)) or not math.isfinite(battery_pct):
+                return FailsafeDecision(
+                    triggered=True,
+                    reason_code="CRITICAL_BATTERY_FAILSAFE",
+                    action="land",
+                    message="Failsafe lettura batteria non valida: atterraggio immediato.",
+                    severity="critical",
+                )
+
+            if battery_pct < self.critical_battery_pct:
+                return FailsafeDecision(
+                    triggered=True,
+                    reason_code="CRITICAL_BATTERY_FAILSAFE",
+                    action="land",
+                    message=(
+                        f"Failsafe batteria critica ({battery_pct:.1f}% < {self.critical_battery_pct}%): "
+                        "atterraggio immediato sul posto."
+                    ),
+                    severity="critical",
+                )
+
+            if battery_pct < self.min_battery_pct:
+                safe_alt = max(
+                    self.min_alt,
+                    min(max(alt_m, self.min_alt), self.default_rtb_altitude_m),
+                )
+                rtb_check = self.validate_trajectory(
+                    x,
+                    y,
+                    0.0,
+                    0.0,
+                    safe_alt,
+                    100.0,
+                    start_alt_m=alt_m,
+                    telemetry_age_s=0.0,
+                )
+                if rtb_check.approved:
+                    return FailsafeDecision(
+                        triggered=True,
+                        reason_code="LOW_BATTERY_FAILSAFE",
+                        action="return_to_base",
+                        message=(
+                            f"Failsafe batteria bassa ({battery_pct:.1f}% < {self.min_battery_pct}%): "
+                            f"rientro autonomo alla base a {safe_alt:.1f}m."
+                        ),
+                        severity="warning",
+                        safe_altitude_m=safe_alt,
+                    )
+                return FailsafeDecision(
+                    triggered=True,
+                    reason_code="LOW_BATTERY_FAILSAFE",
+                    action="land",
+                    message=(
+                        f"Failsafe batteria bassa ({battery_pct:.1f}%) con percorso verso Home ostruito "
+                        f"({rtb_check.reason_code}): atterraggio immediato sul posto."
+                    ),
+                    severity="critical",
+                )
+
+        return FailsafeDecision(
+            triggered=False,
+            reason_code="OK",
+            action="none",
+            message="Stato nominale.",
+            severity="info",
         )

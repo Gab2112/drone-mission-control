@@ -189,3 +189,165 @@ class TestCoordinateConversions:
 
         assert x_out == pytest.approx(x_in, abs=1e-6)
         assert y_out == pytest.approx(y_in, abs=1e-6)
+
+
+class TestExact3DTrajectoryAndInputs:
+    def test_diagonal_3d_climb_entering_building_blocked(self, safety: SafetyController):
+        # Da (10, 0, 6m) a (15, 15, 11m): il segmento entra nel box di sicurezza di building_A (z <= 9.5m)
+        decision = safety.validate_trajectory(
+            10.0, 0.0, 15.0, 15.0, 11.0, 100.0, start_alt_m=6.0
+        )
+        assert decision.approved is False
+        assert decision.reason_code == "OBSTACLE_COLLISION_RISK"
+
+    def test_diagonal_3d_descent_entering_building_blocked(self, safety: SafetyController):
+        # Da sopra building_A (15, 15, 11m) scendendo verso (10, 0, 5m) attraversa z <= 9.5m sopra l'edificio
+        decision = safety.validate_trajectory(
+            15.0, 15.0, 10.0, 0.0, 5.0, 100.0, start_alt_m=11.0
+        )
+        assert decision.approved is False
+        assert decision.reason_code == "OBSTACLE_COLLISION_RISK"
+
+    def test_vertical_climb_then_horizontal_overflight_approved(self, safety: SafetyController):
+        climb = safety.validate_trajectory(
+            10.0, 0.0, 10.0, 0.0, 11.0, 100.0, start_alt_m=6.0
+        )
+        assert climb.approved is True
+        overflight = safety.validate_trajectory(
+            10.0, 0.0, 15.0, 15.0, 11.0, 100.0, start_alt_m=11.0
+        )
+        assert overflight.approved is True
+
+    def test_grazing_corner_caught_analytically_even_with_large_step(self, safety: SafetyController):
+        # Anche con step_m=10.0, l'intersezione analitica rileva l'ingresso nella NFZ o su building_A
+        nfz_decision = safety.validate_trajectory(
+            7.0, 5.0, 7.0, 30.0, 15.0, 100.0, step_m=10.0
+        )
+        assert nfz_decision.approved is False
+        assert nfz_decision.reason_code == "NO_FLY_ZONE_VIOLATION"
+
+        bldg_decision = safety.validate_trajectory(
+            10.0, 10.0, 11.0, 11.0, 5.0, 100.0, step_m=10.0, start_alt_m=5.0
+        )
+        assert bldg_decision.approved is False
+        assert bldg_decision.reason_code == "OBSTACLE_COLLISION_RISK"
+
+    @pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_coordinates_rejected(self, safety: SafetyController, bad_val: float):
+        wp = safety.validate_waypoint(bad_val, 0.0, 5.0, 100.0)
+        assert wp.approved is False
+        assert wp.reason_code == "INVALID_COORDINATES"
+
+        traj = safety.validate_trajectory(0.0, 0.0, bad_val, 0.0, 5.0, 100.0)
+        assert traj.approved is False
+        assert traj.reason_code == "INVALID_COORDINATES"
+
+    def test_out_of_geofence_start_point_rejected(self, safety: SafetyController):
+        decision = safety.validate_trajectory(40.0, 0.0, 10.0, 0.0, 6.0, 100.0)
+        assert decision.approved is False
+        assert decision.reason_code == "GEOFENCE_VIOLATION"
+
+
+class TestTelemetryFreshness:
+    @pytest.mark.parametrize("age_s", [0.0, 1.5, 2.0])
+    def test_fresh_telemetry_approved(self, safety: SafetyController, age_s: float):
+        decision = safety.validate_telemetry_freshness(age_s)
+        assert decision.approved is True
+        assert decision.reason_code == "APPROVED"
+
+    @pytest.mark.parametrize("age_s", [2.01, 5.0, 30.0])
+    def test_stale_telemetry_rejected(self, safety: SafetyController, age_s: float):
+        decision = safety.validate_telemetry_freshness(age_s)
+        assert decision.approved is False
+        assert decision.reason_code == "STALE_TELEMETRY"
+
+    @pytest.mark.parametrize("bad_age", [None, -0.1, float("nan"), float("inf")])
+    def test_invalid_telemetry_timestamp_rejected(self, safety: SafetyController, bad_age):
+        decision = safety.validate_telemetry_freshness(bad_age)
+        assert decision.approved is False
+        assert decision.reason_code == "INVALID_TELEMETRY_TIMESTAMP"
+
+    def test_waypoint_and_trajectory_reject_stale_telemetry(self, safety: SafetyController):
+        wp = safety.validate_waypoint(0.0, 0.0, 5.0, 100.0, telemetry_age_s=3.0)
+        assert wp.approved is False
+        assert wp.reason_code == "STALE_TELEMETRY"
+
+        traj = safety.validate_trajectory(
+            0.0, 0.0, 5.0, 0.0, 5.0, 100.0, telemetry_age_s=3.0
+        )
+        assert traj.approved is False
+        assert traj.reason_code == "STALE_TELEMETRY"
+
+
+class TestDeterministicFailsafe:
+    def test_disarmed_on_ground_no_failsafe(self, safety: SafetyController):
+        res = safety.evaluate_failsafe(
+            x=0.0, y=0.0, alt_m=0.0, battery_pct=5.0, telemetry_age_s=10.0, is_armed=False
+        )
+        assert res.triggered is False
+        assert res.action == "none"
+
+    def test_nominal_flight_no_failsafe(self, safety: SafetyController):
+        res = safety.evaluate_failsafe(
+            x=10.0, y=0.0, alt_m=6.0, battery_pct=80.0, telemetry_age_s=0.1, is_armed=True
+        )
+        assert res.triggered is False
+        assert res.action == "none"
+
+    def test_telemetry_loss_triggers_land(self, safety: SafetyController):
+        res = safety.evaluate_failsafe(
+            x=None, y=None, alt_m=None, battery_pct=80.0, telemetry_age_s=None, is_armed=True
+        )
+        assert res.triggered is True
+        assert res.reason_code == "TELEMETRY_LOSS"
+        assert res.action == "land"
+
+    def test_stale_telemetry_airborne_triggers_land(self, safety: SafetyController):
+        res = safety.evaluate_failsafe(
+            x=5.0, y=0.0, alt_m=6.0, battery_pct=80.0, telemetry_age_s=4.0, is_armed=True
+        )
+        assert res.triggered is True
+        assert res.reason_code == "STALE_TELEMETRY"
+        assert res.action == "land"
+
+    def test_geofence_breach_airborne_triggers_land(self, safety: SafetyController):
+        res = safety.evaluate_failsafe(
+            x=38.0, y=0.0, alt_m=6.0, battery_pct=80.0, telemetry_age_s=0.1, is_armed=True
+        )
+        assert res.triggered is True
+        assert res.reason_code == "GEOFENCE_BREACH_FAILSAFE"
+        assert res.action == "land"
+
+    def test_nfz_intrusion_airborne_triggers_land(self, safety: SafetyController):
+        res = safety.evaluate_failsafe(
+            x=0.0, y=18.0, alt_m=6.0, battery_pct=80.0, telemetry_age_s=0.1, is_armed=True
+        )
+        assert res.triggered is True
+        assert res.reason_code == "NFZ_BREACH_FAILSAFE"
+        assert res.action == "land"
+
+    def test_critical_battery_triggers_land(self, safety: SafetyController):
+        res = safety.evaluate_failsafe(
+            x=10.0, y=0.0, alt_m=6.0, battery_pct=8.0, telemetry_age_s=0.1, is_armed=True
+        )
+        assert res.triggered is True
+        assert res.reason_code == "CRITICAL_BATTERY_FAILSAFE"
+        assert res.action == "land"
+
+    def test_low_battery_with_clear_path_triggers_rtb(self, safety: SafetyController):
+        res = safety.evaluate_failsafe(
+            x=10.0, y=0.0, alt_m=6.0, battery_pct=15.0, telemetry_age_s=0.1, is_armed=True
+        )
+        assert res.triggered is True
+        assert res.reason_code == "LOW_BATTERY_FAILSAFE"
+        assert res.action == "return_to_base"
+        assert res.safe_altitude_m == 6.0
+
+    def test_low_battery_with_nfz_blocking_home_triggers_land(self, safety: SafetyController):
+        # Da (0, 30, 6) la traiettoria retta verso (0, 0) attraversa la NFZ a (0, 18)
+        res = safety.evaluate_failsafe(
+            x=0.0, y=30.0, alt_m=6.0, battery_pct=15.0, telemetry_age_s=0.1, is_armed=True
+        )
+        assert res.triggered is True
+        assert res.reason_code == "LOW_BATTERY_FAILSAFE"
+        assert res.action == "land"
