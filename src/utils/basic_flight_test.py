@@ -1,6 +1,10 @@
 import asyncio
 import math
+import os
+from dotenv import load_dotenv
 from mavsdk import System
+
+load_dotenv()
 
 
 def metri_a_gps(x_est: float, y_nord: float, home_lat: float, home_lon: float) -> tuple[float, float]:
@@ -12,9 +16,10 @@ def metri_a_gps(x_est: float, y_nord: float, home_lat: float, home_lon: float) -
 
 
 async def main():
+    connection_url = os.getenv("PX4_CONNECTION_URL", "udpin://0.0.0.0:14540")
     drone = System()
-    print("[1/6] Connessione a PX4 su udpin://0.0.0.0:14540...")
-    await drone.connect(system_address="udpin://0.0.0.0:14540")
+    print(f"[1/6] Connessione a PX4 su {connection_url}...")
+    await drone.connect(system_address=connection_url)
 
     async for state in drone.core.connection_state():
         if state.is_connected:
@@ -62,10 +67,12 @@ async def main():
     await drone.action.goto_location(lat, lon, home_abs_alt + 6.0, 180.0)
     await asyncio.sleep(12)
 
-    # 5. Ritorno alla Home (0, 0) e atterraggio
-    print("[6/6] Ritorno alla base (RTL) e atterraggio...")
-    await drone.action.return_to_launch()
-    await asyncio.sleep(15)
+    # 5. Ritorno alla Home (0, 0) a quota sicura 6m e atterraggio
+    print("[6/6] Ritorno alla base a quota sicura (6m) e atterraggio...")
+    await drone.action.goto_location(home_lat, home_lon, home_abs_alt + 6.0, 0.0)
+    await asyncio.sleep(10)
+    await drone.action.land()
+    await asyncio.sleep(10)
     print("Sequenza completata!")
 
 

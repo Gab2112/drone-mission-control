@@ -3,6 +3,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -11,80 +12,159 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.mcp_server import drone_tools
 
 
-def _assert_rejected(result: dict, expected_reason: str, label: str) -> None:
-    if result.get("approved") is not False or result.get("reason_code") != expected_reason:
+def _assert_rejected(result: dict[str, Any], expected_reason: str, label: str) -> None:
+    errors = result.get("errors") or []
+    if (
+        result.get("status") != "rejected"
+        or result.get("approved") is not False
+        or result.get("reason_code") != expected_reason
+        or not result.get("operation_id")
+        or not errors
+        or errors[0].get("code") != expected_reason
+    ):
         raise RuntimeError(
             f"[{label}] Atteso blocco '{expected_reason}', ottenuto: {result}"
         )
-    print(f"    -> Blocco confermato ({result['reason_code']}): {result['message']}")
-
-
-def _assert_approved(result: dict, label: str) -> None:
-    if result.get("approved") is not True:
-        raise RuntimeError(f"[{label}] Comando inattesamente rifiutato: {result}")
-    telemetry = result.get("telemetry", {})
     print(
-        f"    -> Eseguito: x={telemetry.get('x')}m, y={telemetry.get('y')}m, "
+        f"    -> Blocco confermato ({result['reason_code']}, op={result['operation_id']}): "
+        f"{result['message']}"
+    )
+
+
+async def _await_operation_completed(
+    dispatch_res: dict[str, Any], label: str, timeout_s: float = 45.0
+) -> dict[str, Any]:
+    if (
+        dispatch_res.get("status") != "accepted"
+        or dispatch_res.get("approved") is not True
+        or not dispatch_res.get("operation_id")
+        or dispatch_res.get("errors") != []
+        or dispatch_res.get("evidence", {}).get("event") != "command_accepted"
+    ):
+        raise RuntimeError(
+            f"[{label}] Accettazione comando non valida: {dispatch_res}"
+        )
+
+    op_id = dispatch_res["operation_id"]
+    print(f"    -> Comando accettato (op={op_id}), attendo completamento...")
+
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while True:
+        progress = await drone_tools.get_mission_progress(op_id)
+        status = progress.get("status")
+        if status in {"completed", "failed", "paused", "aborted", "rejected"}:
+            break
+        if asyncio.get_running_loop().time() >= deadline:
+            raise RuntimeError(f"[{label}] Timeout polling operazione {op_id}: {progress}")
+        await asyncio.sleep(0.05)
+
+    if progress.get("status") != "completed":
+        raise RuntimeError(f"[{label}] Operazione {op_id} non completata: {progress}")
+
+    events = [e.get("event") for e in progress.get("evidence", {}).get("events", [])]
+    if "command_accepted" not in events or "action_completed" not in events:
+        raise RuntimeError(
+            f"[{label}] Eventi distinti mancanti in {op_id}: {events}"
+        )
+
+    telemetry = progress.get("evidence", {}).get("telemetry") or {}
+    print(
+        f"    -> Azione completata ({' -> '.join(events)}): "
+        f"x={telemetry.get('x')}m, y={telemetry.get('y')}m, "
         f"alt={telemetry.get('altitude_m')}m, batt={telemetry.get('battery_pct')}%, "
         f"armed={telemetry.get('is_armed')}"
     )
+    return progress
 
 
 async def run_demo(sim_mode: str) -> None:
     os.environ["SIM_MODE"] = sim_mode
     drone_tools.reset_controller(sim_mode=sim_mode)
 
-    print(f"=== Test di volo MCP + SafetyController (SIM_MODE={sim_mode}) ===")
+    try:
+        print(f"=== Test di volo MCP + SafetyController (SIM_MODE={sim_mode}) ===")
 
-    # 1. Mappa del sito e telemetria iniziale
-    print("[1/7] Lettura mappa del sito e telemetria iniziale...")
-    site_map = drone_tools.get_site_map()
-    print(
-        f"    -> Geofence: x,y in [{site_map['geofence']['min_x_m']}, {site_map['geofence']['max_x_m']}]m | "
-        f"NFZ: {len(site_map['no_fly_zones'])} | Edifici: {len(site_map['buildings'])}"
-    )
-    telemetry = await drone_tools.get_telemetry()
-    print(f"    -> Telemetria iniziale: {telemetry}")
+        # 1. Mappa del sito, stato drone e telemetria iniziale
+        print("[1/8] Lettura mappa del sito, stato drone e telemetria iniziale...")
+        site_res = drone_tools.get_site_map()
+        site_map = site_res["evidence"]["site_map"]
+        print(
+            f"    -> Geofence: x,y in [{site_map['geofence']['min_x_m']}, {site_map['geofence']['max_x_m']}]m | "
+            f"NFZ: {len(site_map['no_fly_zones'])} | Edifici: {len(site_map['buildings'])}"
+        )
+        status_res = await drone_tools.get_drone_status()
+        telemetry_res = await drone_tools.get_telemetry()
+        print(
+            f"    -> Stato iniziale: {status_res['evidence']['drone_status']['flight_mode']} | "
+            f"Telemetria: {telemetry_res['evidence']['telemetry']}"
+        )
 
-    # 2. Test blocco decollo fuori quota
-    print("[2/7] Test sicurezza: tentativo decollo fuori quota (30.0m)...")
-    res = await drone_tools.arm_and_takeoff(30.0)
-    _assert_rejected(res, "ALTITUDE_OUT_OF_BOUNDS", "takeoff_30m")
+        # 2. Test blocco decollo fuori quota
+        print("[2/8] Test sicurezza: tentativo decollo fuori quota (30.0m)...")
+        res = await drone_tools.takeoff(30.0)
+        _assert_rejected(res, "ALTITUDE_OUT_OF_BOUNDS", "takeoff_30m")
 
-    # 3. Decollo valido a 6.0m
-    print("[3/7] Armamento e decollo valido a 6.0m...")
-    res = await drone_tools.arm_and_takeoff(6.0)
-    _assert_approved(res, "takeoff_6m")
+        # 3. Decollo valido a 6.0m
+        print("[3/8] Armamento e decollo valido a 6.0m...")
+        res = await drone_tools.takeoff(6.0)
+        await _await_operation_completed(res, "takeoff_6m")
 
-    # 4. Test blocco traiettoria attraverso No-Fly Zone
-    print("[4/7] Test sicurezza: tentativo traiettoria attraverso No-Fly Zone (0, 30, 6m)...")
-    res = await drone_tools.goto_waypoint(0.0, 30.0, 6.0)
-    _assert_rejected(res, "NO_FLY_ZONE_VIOLATION", "nfz_trajectory")
+        # 4. Test blocco waypoint fuori geofence
+        print("[4/8] Test sicurezza: tentativo waypoint fuori geofence (40, 0, 6m)...")
+        res = await drone_tools.goto_waypoint(40.0, 0.0, 6.0)
+        _assert_rejected(res, "GEOFENCE_VIOLATION", "geofence_40_0")
 
-    # 5. Test blocco collisione con building_A (alto 8m)
-    print("[5/7] Test sicurezza: tentativo collisione con building_A (15, 15, 5m)...")
-    res = await drone_tools.goto_waypoint(15.0, 15.0, 5.0)
-    _assert_rejected(res, "OBSTACLE_COLLISION_RISK", "building_a_collision")
+        # 5. Test blocco traiettoria attraverso No-Fly Zone
+        print("[5/8] Test sicurezza: tentativo traiettoria attraverso No-Fly Zone (0, 30, 6m)...")
+        res = await drone_tools.goto_waypoint(0.0, 30.0, 6.0)
+        _assert_rejected(res, "NO_FLY_ZONE_VIOLATION", "nfz_trajectory")
 
-    # 6. Navigazione sicura: Est -> sorvolo sopra building_A -> disimpegno laterale
-    print("[6/7] Navigazione su waypoint sicuri...")
-    print("  6a) Spostamento a Est (x=10, y=0, z=6m)...")
-    _assert_approved(await drone_tools.goto_waypoint(10.0, 0.0, 6.0), "wp_east")
+        # 6. Test blocco collisione con building_A (alto 8m)
+        print("[6/8] Test sicurezza: tentativo collisione con building_A (15, 15, 5m)...")
+        res = await drone_tools.goto_waypoint(15.0, 15.0, 5.0)
+        _assert_rejected(res, "OBSTACLE_COLLISION_RISK", "building_a_collision")
 
-    print("  6b) Sorvolo sopra building_A (x=15, y=15, z=11m > 8m+1.5m)...")
-    _assert_approved(await drone_tools.goto_waypoint(15.0, 15.0, 11.0), "wp_over_building_a")
+        # 7. Navigazione sicura: Est -> blocco rampa 3D diagonale -> salita verticale -> sorvolo sopra building_A -> disimpegno
+        print("[7/8] Navigazione su waypoint sicuri + controllo rampa 3D...")
+        print("  7a) Spostamento a Est (x=10, y=0, z=6m)...")
+        await _await_operation_completed(
+            await drone_tools.goto_waypoint(10.0, 0.0, 6.0), "wp_east"
+        )
 
-    print("  6c) Uscita dall'ingombro di building_A ad alta quota (x=10, y=5, z=11m)...")
-    _assert_approved(await drone_tools.goto_waypoint(10.0, 5.0, 11.0), "wp_clear_building_a")
+        print("  7b) Test sicurezza rampa 3D: diagonale diretta (10,0,6m) -> (15,15,11m) bloccata...")
+        diag_res = await drone_tools.goto_waypoint(15.0, 15.0, 11.0)
+        _assert_rejected(diag_res, "OBSTACLE_COLLISION_RISK", "building_a_3d_ramp")
 
-    # 7. Test blocco RTL 60m e rientro sicuro a 6m + atterraggio
-    print("[7/7] Test blocco RTL a 60m e rientro sicuro a Home (safe_altitude_m=6.0)...")
-    res = await drone_tools.return_to_home(safe_altitude_m=60.0)
-    _assert_rejected(res, "ALTITUDE_OUT_OF_BOUNDS", "rtl_60m")
+        print("  7c) Salita verticale sicura fuori ingombro (x=10, y=0, z=11m)...")
+        await _await_operation_completed(
+            await drone_tools.goto_waypoint(10.0, 0.0, 11.0), "wp_climb_clear"
+        )
 
-    res = await drone_tools.return_to_home(safe_altitude_m=6.0)
-    _assert_approved(res, "rtl_6m")
-    print("Sequenza MCP completata con successo!")
+        print("  7d) Sorvolo sopra building_A (x=15, y=15, z=11m > 8m+1.5m)...")
+        await _await_operation_completed(
+            await drone_tools.goto_waypoint(15.0, 15.0, 11.0), "wp_over_building_a"
+        )
+
+        print("  7e) Uscita dall'ingombro di building_A ad alta quota (x=10, y=5, z=11m)...")
+        await _await_operation_completed(
+            await drone_tools.goto_waypoint(10.0, 5.0, 11.0), "wp_clear_building_a"
+        )
+
+        # 8. Test blocco RTL 60m e rientro sicuro a 6m + atterraggio
+        print("[8/8] Test blocco RTL a 60m e rientro sicuro a base (safe_altitude_m=6.0)...")
+        res = await drone_tools.return_to_base(safe_altitude_m=60.0)
+        _assert_rejected(res, "ALTITUDE_OUT_OF_BOUNDS", "rtb_60m")
+
+        res = await drone_tools.return_to_base(safe_altitude_m=6.0)
+        await _await_operation_completed(res, "rtb_6m")
+
+        final_status = await drone_tools.get_drone_status()
+        print(
+            f"    -> Stato finale: {final_status['evidence']['drone_status']['flight_mode']}"
+        )
+        print("Sequenza MCP completata con successo!")
+    finally:
+        await drone_tools.get_controller().shutdown()
 
 
 def main() -> None:
