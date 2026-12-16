@@ -1574,6 +1574,133 @@ class DroneMissionController:
         self._ensure_failsafe_monitor()
         return await self._dispatch_land(initiated_by="client", preempt=True)
 
+    async def validate_mission_plan(
+        self,
+        waypoints: list[dict[str, Any]],
+        takeoff_altitude_m: float | None = 6.0,
+        return_altitude_m: float = 6.0,
+    ) -> dict[str, Any]:
+        """Valida un intero piano di missione prima di armare o muovere il drone."""
+        self._ensure_failsafe_monitor()
+        target = {
+            "takeoff_altitude_m": takeoff_altitude_m,
+            "waypoints": waypoints,
+            "return_altitude_m": return_altitude_m,
+        }
+        if self._failsafe_active:
+            return self._rejected_response(
+                "validate_mission_plan",
+                SafetyDecision(
+                    False,
+                    "FAILSAFE_ACTIVE",
+                    f"Failsafe attivo ({self._failsafe_reason}): piano rifiutato.",
+                ),
+                target=target,
+            )
+
+        try:
+            state = await self._read_state()
+        except TimeoutError as exc:
+            return self._rejected_response(
+                "validate_mission_plan",
+                SafetyDecision(False, "TELEMETRY_TIMEOUT", str(exc)),
+                target=target,
+            )
+
+        tel = self._format_telemetry(state)
+        effective_takeoff = takeoff_altitude_m
+        if state.is_armed and state.altitude_m > 0.3:
+            effective_takeoff = None
+        elif effective_takeoff is None:
+            return self._rejected_response(
+                "validate_mission_plan",
+                SafetyDecision(
+                    False,
+                    "TAKEOFF_REQUIRED",
+                    "Il drone è a terra: specificare takeoff_altitude_m per validare il piano.",
+                ),
+                target=target,
+                telemetry=tel,
+            )
+
+        parsed_waypoints: list[tuple[float, float, float]] = []
+        for idx, wp in enumerate(waypoints, start=1):
+            if not isinstance(wp, dict) or not {"x", "y", "altitude_m"}.issubset(wp.keys()):
+                return self._rejected_response(
+                    "validate_mission_plan",
+                    SafetyDecision(
+                        False,
+                        "INVALID_COORDINATES",
+                        f"Waypoint {idx} deve contenere le chiavi 'x', 'y', 'altitude_m'.",
+                    ),
+                    target=target,
+                    telemetry=tel,
+                )
+            try:
+                parsed_waypoints.append(
+                    (float(wp["x"]), float(wp["y"]), float(wp["altitude_m"]))
+                )
+            except (TypeError, ValueError):
+                return self._rejected_response(
+                    "validate_mission_plan",
+                    SafetyDecision(
+                        False,
+                        "INVALID_COORDINATES",
+                        f"Waypoint {idx} contiene coordinate non numeriche.",
+                    ),
+                    target=target,
+                    telemetry=tel,
+                )
+
+        decision = self.safety.validate_mission_plan(
+            start_x=state.x,
+            start_y=state.y,
+            start_alt_m=state.altitude_m,
+            battery_pct=state.battery_pct,
+            waypoints=parsed_waypoints,
+            takeoff_altitude_m=effective_takeoff,
+            return_altitude_m=float(return_altitude_m),
+            telemetry_age_s=self._telemetry_age_s(state),
+        )
+
+        evidence = {
+            "failed_step_index": decision.failed_step_index,
+            "failed_step_type": decision.failed_step_type,
+            "estimated_total_distance_m": decision.estimated_total_distance_m,
+            "estimated_remaining_battery_pct": decision.estimated_remaining_battery_pct,
+            "telemetry": tel,
+        }
+        if not decision.approved:
+            return self._build_response(
+                status="rejected",
+                operation_id=_new_operation_id(),
+                command="validate_mission_plan",
+                approved=False,
+                reason_code=decision.reason_code,
+                message=decision.message,
+                errors=[
+                    _make_error(
+                        decision.reason_code,
+                        decision.message,
+                        {
+                            "failed_step_index": decision.failed_step_index,
+                            "failed_step_type": decision.failed_step_type,
+                        },
+                    )
+                ],
+                evidence=evidence,
+            )
+
+        return self._build_response(
+            status="ok",
+            operation_id=_new_operation_id(),
+            command="validate_mission_plan",
+            approved=True,
+            reason_code=decision.reason_code,
+            message=decision.message,
+            evidence=evidence,
+        )
+
 
 mcp = FastMCP("drone-mission-control")
 _controller: DroneMissionController | None = None
@@ -1690,6 +1817,26 @@ async def return_to_base(safe_altitude_m: float = 6.0) -> dict[str, Any]:
 async def land() -> dict[str, Any]:
     """Avvia l'atterraggio immediato sul posto (disponibile anche con batteria bassa o failsafe)."""
     return await get_controller().land()
+
+
+@mcp.tool()
+async def validate_mission_plan(
+    waypoints: list[dict[str, float]],
+    takeoff_altitude_m: float | None = 6.0,
+    return_altitude_m: float = 6.0,
+) -> dict[str, Any]:
+    """Valida deterministicamente un intero piano di missione (decollo, waypoint, rientro e batteria) senza muovere il drone.
+
+    Args:
+        waypoints: Lista ordinata di dict {'x': float, 'y': float, 'altitude_m': float}.
+        takeoff_altitude_m: Quota di decollo richiesta se il drone è a terra (default 6.0m).
+        return_altitude_m: Quota sicura di rientro verso Home (0, 0) (default 6.0m).
+    """
+    return await get_controller().validate_mission_plan(
+        waypoints=waypoints,
+        takeoff_altitude_m=takeoff_altitude_m,
+        return_altitude_m=return_altitude_m,
+    )
 
 
 if __name__ == "__main__":

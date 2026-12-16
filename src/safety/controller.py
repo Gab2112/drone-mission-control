@@ -1,7 +1,7 @@
 import math
 import os
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Sequence, Tuple
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -40,6 +40,17 @@ class FailsafeDecision:
     message: str
     severity: str = "info"  # "info" | "warning" | "critical"
     safe_altitude_m: float | None = None
+
+
+@dataclass(frozen=True)
+class MissionPlanDecision:
+    approved: bool
+    reason_code: str
+    message: str
+    failed_step_index: int | None = None
+    failed_step_type: str | None = None
+    estimated_total_distance_m: float = 0.0
+    estimated_remaining_battery_pct: float = 0.0
 
 
 class SafetyController:
@@ -390,6 +401,164 @@ class SafetyController:
             True,
             "APPROVED",
             f"Traiettoria da ({start_x:.1f}, {start_y:.1f}, {z1:.1f}m) a ({target_x:.1f}, {target_y:.1f}, {alt_m:.1f}m) valida.",
+        )
+
+    def validate_mission_plan(
+        self,
+        *,
+        start_x: float,
+        start_y: float,
+        start_alt_m: float,
+        battery_pct: float,
+        waypoints: Sequence[Tuple[float, float, float]],
+        takeoff_altitude_m: float | None = None,
+        return_altitude_m: float = 6.0,
+        telemetry_age_s: float | None = 0.0,
+        battery_per_meter_pct: float = 0.15,
+        base_step_battery_pct: float = 0.5,
+    ) -> MissionPlanDecision:
+        """Valida deterministicamente un intero piano di missione prima dell'esecuzione."""
+        finite_err = self._check_finite(
+            start_x=start_x,
+            start_y=start_y,
+            start_alt_m=start_alt_m,
+            battery_pct=battery_pct,
+            return_altitude_m=return_altitude_m,
+        )
+        if finite_err is not None:
+            return MissionPlanDecision(False, finite_err.reason_code, finite_err.message)
+
+        if telemetry_age_s is not None:
+            fresh_decision = self.validate_telemetry_freshness(telemetry_age_s)
+            if not fresh_decision.approved:
+                return MissionPlanDecision(
+                    False, fresh_decision.reason_code, fresh_decision.message
+                )
+
+        cur_x, cur_y, cur_alt = float(start_x), float(start_y), float(start_alt_m)
+        sim_battery = float(battery_pct)
+        total_distance = 0.0
+
+        if takeoff_altitude_m is not None:
+            takeoff_decision = self.validate_waypoint(
+                cur_x,
+                cur_y,
+                float(takeoff_altitude_m),
+                sim_battery,
+                telemetry_age_s=telemetry_age_s,
+            )
+            if not takeoff_decision.approved:
+                return MissionPlanDecision(
+                    False,
+                    takeoff_decision.reason_code,
+                    f"Piano rifiutato al decollo: {takeoff_decision.message}",
+                    failed_step_index=0,
+                    failed_step_type="takeoff",
+                    estimated_total_distance_m=0.0,
+                    estimated_remaining_battery_pct=sim_battery,
+                )
+            climb_dist = abs(float(takeoff_altitude_m) - cur_alt)
+            total_distance += climb_dist
+            sim_battery = max(
+                0.0, sim_battery - (1.0 + climb_dist * battery_per_meter_pct)
+            )
+            cur_alt = float(takeoff_altitude_m)
+
+        for idx, wp in enumerate(waypoints, start=1):
+            if len(wp) != 3:
+                return MissionPlanDecision(
+                    False,
+                    "INVALID_COORDINATES",
+                    f"Waypoint {idx} deve contenere esattamente (x, y, altitude_m).",
+                    failed_step_index=idx,
+                    failed_step_type="goto_waypoint",
+                    estimated_total_distance_m=round(total_distance, 3),
+                    estimated_remaining_battery_pct=round(sim_battery, 2),
+                )
+            wx, wy, walt = float(wp[0]), float(wp[1]), float(wp[2])
+            seg_decision = self.validate_trajectory(
+                cur_x,
+                cur_y,
+                wx,
+                wy,
+                walt,
+                sim_battery,
+                start_alt_m=cur_alt,
+                telemetry_age_s=telemetry_age_s,
+            )
+            if not seg_decision.approved:
+                return MissionPlanDecision(
+                    False,
+                    seg_decision.reason_code,
+                    f"Piano rifiutato al waypoint {idx} ({wx:.1f}, {wy:.1f}, {walt:.1f}m): {seg_decision.message}",
+                    failed_step_index=idx,
+                    failed_step_type="goto_waypoint",
+                    estimated_total_distance_m=round(total_distance, 3),
+                    estimated_remaining_battery_pct=round(sim_battery, 2),
+                )
+
+            seg_dist = math.sqrt((wx - cur_x) ** 2 + (wy - cur_y) ** 2 + (walt - cur_alt) ** 2)
+            total_distance += seg_dist
+            sim_battery = max(
+                0.0, sim_battery - (base_step_battery_pct + seg_dist * battery_per_meter_pct)
+            )
+            cur_x, cur_y, cur_alt = wx, wy, walt
+
+        rtb_idx = len(waypoints) + 1
+        rtb_decision = self.validate_trajectory(
+            cur_x,
+            cur_y,
+            0.0,
+            0.0,
+            float(return_altitude_m),
+            sim_battery,
+            start_alt_m=cur_alt,
+            telemetry_age_s=telemetry_age_s,
+        )
+        if not rtb_decision.approved:
+            return MissionPlanDecision(
+                False,
+                rtb_decision.reason_code,
+                f"Piano rifiutato al rientro verso Home: {rtb_decision.message}",
+                failed_step_index=rtb_idx,
+                failed_step_type="return_to_base",
+                estimated_total_distance_m=round(total_distance, 3),
+                estimated_remaining_battery_pct=round(sim_battery, 2),
+            )
+
+        rtb_dist = (
+            math.sqrt(cur_x ** 2 + cur_y ** 2 + (float(return_altitude_m) - cur_alt) ** 2)
+            + float(return_altitude_m)
+        )
+        total_distance += rtb_dist
+        sim_battery = max(
+            0.0, sim_battery - (base_step_battery_pct + rtb_dist * battery_per_meter_pct)
+        )
+        if sim_battery < self.min_battery_pct:
+            return MissionPlanDecision(
+                False,
+                "LOW_BATTERY",
+                (
+                    f"Batteria stimata insufficiente per completare l'intera missione "
+                    f"({sim_battery:.1f}% < {self.min_battery_pct}%)."
+                ),
+                failed_step_index=rtb_idx,
+                failed_step_type="return_to_base",
+                estimated_total_distance_m=round(total_distance, 3),
+                estimated_remaining_battery_pct=round(sim_battery, 2),
+            )
+
+        return MissionPlanDecision(
+            True,
+            "APPROVED",
+            (
+                f"Piano completo approvato ({len(waypoints)} waypoint, "
+                f"distanza stimata {total_distance:.1f}m, batteria finale stimata {sim_battery:.1f}%)."
+            ),
+            failed_step_index=None,
+            failed_step_type=None,
+            estimated_total_distance_m=round(total_distance, 3),
+            estimated_remaining_battery_pct=round(sim_battery, 2),
         )
 
     def evaluate_failsafe(

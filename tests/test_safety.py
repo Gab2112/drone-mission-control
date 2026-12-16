@@ -351,3 +351,81 @@ class TestDeterministicFailsafe:
         assert res.triggered is True
         assert res.reason_code == "LOW_BATTERY_FAILSAFE"
         assert res.action == "land"
+
+
+class TestMissionPlanValidation:
+    def test_valid_full_mission_plan_approved(self, safety: SafetyController):
+        res = safety.validate_mission_plan(
+            start_x=0.0,
+            start_y=0.0,
+            start_alt_m=0.0,
+            battery_pct=100.0,
+            takeoff_altitude_m=6.0,
+            waypoints=[(10.0, 0.0, 6.0), (10.0, 0.0, 11.0), (15.0, 15.0, 11.0), (10.0, 5.0, 11.0)],
+            return_altitude_m=6.0,
+        )
+        assert res.approved is True
+        assert res.reason_code == "APPROVED"
+        assert res.failed_step_index is None
+        assert res.estimated_total_distance_m > 0.0
+        assert res.estimated_remaining_battery_pct >= 20.0
+
+    def test_plan_rejects_bad_takeoff_altitude(self, safety: SafetyController):
+        res = safety.validate_mission_plan(
+            start_x=0.0,
+            start_y=0.0,
+            start_alt_m=0.0,
+            battery_pct=100.0,
+            takeoff_altitude_m=30.0,
+            waypoints=[(10.0, 0.0, 6.0)],
+            return_altitude_m=6.0,
+        )
+        assert res.approved is False
+        assert res.reason_code == "ALTITUDE_OUT_OF_BOUNDS"
+        assert res.failed_step_index == 0
+        assert res.failed_step_type == "takeoff"
+
+    def test_plan_rejects_nfz_crossing_waypoint(self, safety: SafetyController):
+        res = safety.validate_mission_plan(
+            start_x=0.0,
+            start_y=0.0,
+            start_alt_m=0.0,
+            battery_pct=100.0,
+            takeoff_altitude_m=6.0,
+            waypoints=[(0.0, 30.0, 6.0)],
+            return_altitude_m=6.0,
+        )
+        assert res.approved is False
+        assert res.reason_code == "NO_FLY_ZONE_VIOLATION"
+        assert res.failed_step_index == 1
+        assert res.failed_step_type == "goto_waypoint"
+
+    def test_plan_rejects_blocked_return_path(self, safety: SafetyController):
+        # Detour around NFZ to (0, 30) succeeds, but direct return from (0, 30) to (0, 0) crosses NFZ
+        res = safety.validate_mission_plan(
+            start_x=0.0,
+            start_y=0.0,
+            start_alt_m=0.0,
+            battery_pct=100.0,
+            takeoff_altitude_m=6.0,
+            waypoints=[(10.0, 18.0, 6.0), (0.0, 30.0, 6.0)],
+            return_altitude_m=6.0,
+        )
+        assert res.approved is False
+        assert res.reason_code == "NO_FLY_ZONE_VIOLATION"
+        assert res.failed_step_index == 3
+        assert res.failed_step_type == "return_to_base"
+
+    def test_plan_rejects_insufficient_battery_for_round_trip(self, safety: SafetyController):
+        # Enough battery to take off (22% >= 20%), not enough to fly 60m and return above 20%
+        res = safety.validate_mission_plan(
+            start_x=0.0,
+            start_y=0.0,
+            start_alt_m=0.0,
+            battery_pct=22.0,
+            takeoff_altitude_m=6.0,
+            waypoints=[(20.0, 0.0, 6.0)],
+            return_altitude_m=6.0,
+        )
+        assert res.approved is False
+        assert res.reason_code == "LOW_BATTERY"

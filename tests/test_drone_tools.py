@@ -345,6 +345,38 @@ class TestMockModeTools:
 
         asyncio.run(scenario())
 
+    def test_validate_mission_plan_tool(self):
+        async def scenario():
+            try:
+                good = await drone_tools.validate_mission_plan(
+                    waypoints=[{"x": 10.0, "y": 0.0, "altitude_m": 6.0}],
+                    takeoff_altitude_m=6.0,
+                    return_altitude_m=6.0,
+                )
+                _assert_envelope(good)
+                assert good["status"] == "ok"
+                assert good["approved"] is True
+
+                bad = await drone_tools.validate_mission_plan(
+                    waypoints=[{"x": 0.0, "y": 30.0, "altitude_m": 6.0}],
+                    takeoff_altitude_m=6.0,
+                    return_altitude_m=6.0,
+                )
+                _assert_envelope(bad)
+                assert bad["status"] == "rejected"
+                assert bad["approved"] is False
+                assert bad["reason_code"] == "NO_FLY_ZONE_VIOLATION"
+                assert bad["evidence"]["failed_step_index"] == 1
+
+                # Stato invariato (nessun movimento o armamento durante validate_mission_plan)
+                tel = (await drone_tools.get_telemetry())["evidence"]["telemetry"]
+                assert (tel["x"], tel["y"], tel["altitude_m"]) == (0.0, 0.0, 0.0)
+                assert tel["is_armed"] is False
+            finally:
+                await drone_tools.get_controller().shutdown()
+
+        asyncio.run(scenario())
+
 
 class _FakeAsyncStream:
     def __init__(self, items):

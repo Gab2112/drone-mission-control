@@ -1,2 +1,2 @@
 def main() -> None:
-    print("Hello from drone-mission-control!")
+    print("[drone_mission_control] Hello from drone-mission-control!")
