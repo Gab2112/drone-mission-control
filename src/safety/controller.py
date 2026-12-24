@@ -169,7 +169,7 @@ class SafetyController:
         building: BuildingObstacle,
         margin: float,
     ) -> Tuple[bool, float, float, float, float]:
-        """Intersezione analitica segmento 3D contro AABB edificio espanso dal margine (slab Kay-Kajiya)."""
+        """Verifica se il segmento entra nel footprint dell'edificio mentre almeno un estremo è <= max_z."""
         min_x = building.center_x - building.half_x - margin
         max_x = building.center_x + building.half_x + margin
         min_y = building.center_y - building.half_y - margin
@@ -201,18 +201,10 @@ class SafetyController:
                 if t_min > t_max:
                     return False, 0.0, x1, y1, z1
 
-        # Edificio occupa z <= max_z (dal suolo fino a height_m + margin)
-        if abs(dz) < 1e-12:
-            if z1 > max_z:
-                return False, 0.0, x1, y1, z1
-        else:
-            t_hit = (max_z - z1) / dz
-            if dz > 0.0:
-                t_max = min(t_max, t_hit)
-            else:
-                t_min = max(t_min, t_hit)
-            if t_min > t_max:
-                return False, 0.0, x1, y1, z1
+        # In PX4 XY e Z sono assi disaccoppiati: se la proiezione XY interseca l'edificio
+        # mentre z1 o z2 è <= max_z, il drone non ha ancora garantito il sorvolo sicuro.
+        if min(z1, z2) > max_z:
+            return False, 0.0, x1, y1, z1
 
         hit_x = x1 + t_min * dx
         hit_y = y1 + t_min * dy
@@ -360,7 +352,7 @@ class SafetyController:
                 f"Punto di partenza ({start_x:.1f}, {start_y:.1f}) fuori dal geofence [{-self.max_x}, {self.max_x}]m.",
             )
 
-        if start_alt_m is not None and start_alt_m > self.max_alt:
+        if start_alt_m is not None and start_alt_m > (self.max_alt + 0.5):
             return SafetyDecision(
                 False,
                 "ALTITUDE_OUT_OF_BOUNDS",

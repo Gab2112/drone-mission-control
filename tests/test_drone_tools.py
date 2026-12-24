@@ -641,3 +641,37 @@ class TestLiveModeWithMockedMavsdk:
                 await ctrl.shutdown()
 
         asyncio.run(scenario())
+
+    def test_live_mode_blocks_diagonal_building_ramp_with_hover_drift(self, monkeypatch):
+        fake_system = _FakeMavsdkSystem()
+        fake_system.is_armed = True
+        fake_system.cur_rel_alt = 6.08
+        fake_system.cur_lat, fake_system.cur_lon = SafetyController.local_xy_to_gps(
+            9.954, -0.056, fake_system.home_lat, fake_system.home_lon
+        )
+
+        fake_mavsdk = ModuleType("mavsdk")
+        fake_mavsdk.System = lambda: fake_system
+        fake_mavsdk_telemetry = ModuleType("mavsdk.telemetry")
+        fake_mavsdk_telemetry.LandedState = SimpleNamespace(ON_GROUND="ON_GROUND")
+
+        monkeypatch.setitem(sys.modules, "mavsdk", fake_mavsdk)
+        monkeypatch.setitem(sys.modules, "mavsdk.telemetry", fake_mavsdk_telemetry)
+        monkeypatch.setenv("SIM_MODE", "live")
+        ctrl = drone_tools.reset_controller(
+            sim_mode="live",
+            enable_failsafe_monitor=False,
+            system_address="udpin://0.0.0.0:14540",
+        )
+
+        async def scenario():
+            try:
+                res = await drone_tools.goto_waypoint(15.0, 15.0, 11.0)
+                assert res["status"] == "rejected"
+                assert res["approved"] is False
+                assert res["reason_code"] == "OBSTACLE_COLLISION_RISK"
+                assert fake_system.calls == []
+            finally:
+                await ctrl.shutdown()
+
+        asyncio.run(scenario())

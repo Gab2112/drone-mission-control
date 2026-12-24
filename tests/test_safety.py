@@ -200,6 +200,21 @@ class TestExact3DTrajectoryAndInputs:
         assert decision.approved is False
         assert decision.reason_code == "OBSTACLE_COLLISION_RISK"
 
+    def test_diagonal_3d_climb_with_live_hover_drift_blocked(self, safety: SafetyController):
+        # Telemetria reale PX4: x=9.954, y=-0.056, z=6.08 -> (15, 15, 11m) deve comunque bloccare
+        decision = safety.validate_trajectory(
+            9.954, -0.056, 15.0, 15.0, 11.0, 100.0, start_alt_m=6.08
+        )
+        assert decision.approved is False
+        assert decision.reason_code == "OBSTACLE_COLLISION_RISK"
+
+    def test_slight_live_altitude_overshoot_can_descend_safely(self, safety: SafetyController):
+        decision = safety.validate_trajectory(
+            0.0, 0.0, 0.0, 0.0, 10.0, 100.0, start_alt_m=25.2
+        )
+        assert decision.approved is True
+        assert decision.reason_code == "APPROVED"
+
     def test_diagonal_3d_descent_entering_building_blocked(self, safety: SafetyController):
         # Da sopra building_A (15, 15, 11m) scendendo verso (10, 0, 5m) attraversa z <= 9.5m sopra l'edificio
         decision = safety.validate_trajectory(
