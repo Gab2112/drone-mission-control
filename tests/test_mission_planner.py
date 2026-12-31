@@ -7,7 +7,13 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
-from src.agents.mission_planner import run_mission
+from src.agents.mission_planner import (
+    FlightPlan,
+    PlannedWaypoint,
+    _deduplicate_waypoints,
+    _parse_plan_from_response,
+    run_mission,
+)
 from src.mcp_server import drone_tools
 
 
@@ -187,3 +193,106 @@ def test_exhausted_replans_aborts_before_arming():
     assert final_state["replan_count"] == 2
     assert final_state["executed_results"] == []
     assert final_state["telemetry"]["is_armed"] is False
+
+
+def test_parse_plan_raw_decode_ignores_trailing_text_and_extra_braces():
+    noisy = (
+        "Here is the plan:\n"
+        '{"reasoning": "ok", "takeoff_altitude_m": 6.0, '
+        '"waypoints": [{"x": 10.0, "y": 0.0, "altitude_m": 6.0, "purpose": "target"}], '
+        '"return_altitude_m": 6.0}\n'
+        "}} extra text after json"
+    )
+    plan, tool_call_id, err = _parse_plan_from_response(AIMessage(content=noisy))
+    assert err is None
+    assert tool_call_id is None
+    assert plan is not None
+    assert plan.takeoff_altitude_m == 6.0
+    assert len(plan.waypoints) == 1
+    assert (plan.waypoints[0].x, plan.waypoints[0].y, plan.waypoints[0].altitude_m) == (
+        10.0,
+        0.0,
+        6.0,
+    )
+
+
+def test_parse_plan_raw_decode_unwraps_tool_envelope():
+    wrapped = (
+        '{"name": "submit_flight_plan", "arguments": {'
+        '"reasoning": "safe", "takeoff_altitude_m": 6.0, '
+        '"waypoints": [{"x": 8.0, "y": 2.0, "altitude_m": 6.0}], '
+        '"return_altitude_m": 6.0}} trailing note'
+    )
+    plan, tool_call_id, err = _parse_plan_from_response(AIMessage(content=wrapped))
+    assert err is None
+    assert tool_call_id is None
+    assert plan is not None
+    assert len(plan.waypoints) == 1
+    assert (plan.waypoints[0].x, plan.waypoints[0].y) == (8.0, 2.0)
+
+
+def test_deduplicate_waypoints_strips_home_and_consecutive_duplicates():
+    plan = FlightPlan(
+        takeoff_altitude_m=6.0,
+        return_altitude_m=6.0,
+        waypoints=[
+            PlannedWaypoint(x=0.0, y=0.0, altitude_m=6.0, purpose="redundant_takeoff"),
+            PlannedWaypoint(x=10.0, y=0.0, altitude_m=6.0, purpose="target"),
+            PlannedWaypoint(x=10.0, y=0.0, altitude_m=6.0, purpose="duplicate_target"),
+            PlannedWaypoint(x=0.0, y=0.0, altitude_m=6.0, purpose="redundant_return"),
+        ],
+    )
+    cleaned, removed = _deduplicate_waypoints(
+        plan, {"is_armed": False, "x": 0.0, "y": 0.0, "altitude_m": 0.0}
+    )
+    assert len(removed) == 3
+    assert [(w.x, w.y, w.altitude_m) for w in cleaned.waypoints] == [(10.0, 0.0, 6.0)]
+
+
+def test_deduplicate_waypoints_preserves_non_consecutive_detour():
+    plan = FlightPlan(
+        takeoff_altitude_m=6.0,
+        return_altitude_m=6.0,
+        waypoints=[
+            PlannedWaypoint(x=10.0, y=18.0, altitude_m=6.0, purpose="east_detour"),
+            PlannedWaypoint(x=0.0, y=30.0, altitude_m=6.0, purpose="target"),
+            PlannedWaypoint(x=10.0, y=18.0, altitude_m=6.0, purpose="east_return"),
+        ],
+    )
+    cleaned, removed = _deduplicate_waypoints(
+        plan, {"is_armed": False, "x": 0.0, "y": 0.0, "altitude_m": 0.0}
+    )
+    assert removed == []
+    assert len(cleaned.waypoints) == 3
+
+
+def test_mission_planner_executes_without_redundant_origin_waypoints():
+    model = _ScriptedChatModel(
+        responses=[
+            _plan_call(
+                "plan_redundant",
+                takeoff_altitude_m=6.0,
+                waypoints=[
+                    {"x": 0.0, "y": 0.0, "altitude_m": 6.0, "purpose": "origin"},
+                    {"x": 10.0, "y": 0.0, "altitude_m": 6.0, "purpose": "target"},
+                    {"x": 10.0, "y": 0.0, "altitude_m": 6.0, "purpose": "dup"},
+                    {"x": 0.0, "y": 0.0, "altitude_m": 6.0, "purpose": "home"},
+                ],
+                return_altitude_m=6.0,
+            )
+        ]
+    )
+    final_state = asyncio.run(
+        run_mission(
+            goal="Fly to (10, 0) at 6m and return.",
+            sim_mode="mock",
+            max_replans=2,
+            model=model,
+        )
+    )
+    assert final_state["status"] == "completed"
+    assert [e["step"]["type"] for e in final_state["executed_results"]] == [
+        "takeoff",
+        "goto_waypoint",
+        "return_to_base",
+    ]
