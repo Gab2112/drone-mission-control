@@ -112,7 +112,7 @@ def create_ollama_model(
     temperature: float = 0.0,
 ) -> ChatOllama:
     """Create a ChatOllama client configured from environment variables."""
-    resolved_model = model_name or os.getenv("OLLAMA_MODEL", "QwenModel:latest")
+    resolved_model = model_name or os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
     resolved_url = base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     log(f"Initializing ChatOllama model={resolved_model!r} base_url={resolved_url!r}")
     return ChatOllama(
