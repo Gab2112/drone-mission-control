@@ -8,6 +8,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
 from src.agents.mission_planner import (
+    DEFAULT_TAKEOFF_ALTITUDE_M,
     FlightPlan,
     PlannedWaypoint,
     _deduplicate_waypoints,
@@ -173,8 +174,7 @@ def test_exhausted_replans_aborts_before_arming():
         responses=[
             _plan_call(
                 f"plan_bad_{i}",
-                takeoff_altitude_m=30.0,  # Above max_alt=25.0
-                waypoints=[{"x": 5.0, "y": 0.0, "altitude_m": 6.0}],
+                waypoints=[{"x": 5.0, "y": 0.0, "altitude_m": 30.0}],  # Above max_alt=25.0
             )
             for i in range(5)
         ]
@@ -182,7 +182,7 @@ def test_exhausted_replans_aborts_before_arming():
 
     final_state = asyncio.run(
         run_mission(
-            goal="Take off to 30m",
+            goal="Fly to (5, 0) at 30m",
             sim_mode="mock",
             max_replans=2,
             model=model,
@@ -195,10 +195,49 @@ def test_exhausted_replans_aborts_before_arming():
     assert final_state["telemetry"]["is_armed"] is False
 
 
+def test_fixed_takeoff_altitude_ignores_llm_takeoff_override():
+    model = _ScriptedChatModel(
+        responses=[
+            _plan_call(
+                "plan_bad_takeoff",
+                takeoff_altitude_m=0.118,  # Copied telemetry altitude -> must be ignored
+                waypoints=[
+                    {"x": 5.0, "y": 5.0, "altitude_m": 9.0, "purpose": "target_1"},
+                    {"x": -5.0, "y": 5.0, "altitude_m": 12.0, "purpose": "target_2"},
+                ],
+                return_altitude_m=6.0,
+            )
+        ]
+    )
+
+    final_state = asyncio.run(
+        run_mission(
+            goal="Fly to (5, 5) at 9m, then (-5, 5) at 12m, then return.",
+            sim_mode="mock",
+            max_replans=2,
+            model=model,
+        )
+    )
+
+    assert final_state["status"] == "completed"
+    executed = final_state["executed_results"]
+    assert executed[0]["step"] == {
+        "type": "takeoff",
+        "altitude_m": DEFAULT_TAKEOFF_ALTITUDE_M,
+    }
+    assert [e["step"]["type"] for e in executed] == [
+        "takeoff",
+        "goto_waypoint",
+        "goto_waypoint",
+        "return_to_base",
+    ]
+    assert "takeoff_altitude_m" not in FlightPlan.model_fields
+
+
 def test_parse_plan_raw_decode_ignores_trailing_text_and_extra_braces():
     noisy = (
         "Here is the plan:\n"
-        '{"reasoning": "ok", "takeoff_altitude_m": 6.0, '
+        '{"reasoning": "ok", '
         '"waypoints": [{"x": 10.0, "y": 0.0, "altitude_m": 6.0, "purpose": "target"}], '
         '"return_altitude_m": 6.0}\n'
         "}} extra text after json"
@@ -207,7 +246,6 @@ def test_parse_plan_raw_decode_ignores_trailing_text_and_extra_braces():
     assert err is None
     assert tool_call_id is None
     assert plan is not None
-    assert plan.takeoff_altitude_m == 6.0
     assert len(plan.waypoints) == 1
     assert (plan.waypoints[0].x, plan.waypoints[0].y, plan.waypoints[0].altitude_m) == (
         10.0,
@@ -219,7 +257,7 @@ def test_parse_plan_raw_decode_ignores_trailing_text_and_extra_braces():
 def test_parse_plan_raw_decode_unwraps_tool_envelope():
     wrapped = (
         '{"name": "submit_flight_plan", "arguments": {'
-        '"reasoning": "safe", "takeoff_altitude_m": 6.0, '
+        '"reasoning": "safe", '
         '"waypoints": [{"x": 8.0, "y": 2.0, "altitude_m": 6.0}], '
         '"return_altitude_m": 6.0}} trailing note'
     )
@@ -233,10 +271,9 @@ def test_parse_plan_raw_decode_unwraps_tool_envelope():
 
 def test_deduplicate_waypoints_strips_home_and_consecutive_duplicates():
     plan = FlightPlan(
-        takeoff_altitude_m=6.0,
         return_altitude_m=6.0,
         waypoints=[
-            PlannedWaypoint(x=0.0, y=0.0, altitude_m=6.0, purpose="redundant_takeoff"),
+            PlannedWaypoint(x=0.0, y=0.0, altitude_m=5.0, purpose="redundant_takeoff"),
             PlannedWaypoint(x=10.0, y=0.0, altitude_m=6.0, purpose="target"),
             PlannedWaypoint(x=10.0, y=0.0, altitude_m=6.0, purpose="duplicate_target"),
             PlannedWaypoint(x=0.0, y=0.0, altitude_m=6.0, purpose="redundant_return"),
@@ -251,7 +288,6 @@ def test_deduplicate_waypoints_strips_home_and_consecutive_duplicates():
 
 def test_deduplicate_waypoints_preserves_non_consecutive_detour():
     plan = FlightPlan(
-        takeoff_altitude_m=6.0,
         return_altitude_m=6.0,
         waypoints=[
             PlannedWaypoint(x=10.0, y=18.0, altitude_m=6.0, purpose="east_detour"),
@@ -271,9 +307,8 @@ def test_mission_planner_executes_without_redundant_origin_waypoints():
         responses=[
             _plan_call(
                 "plan_redundant",
-                takeoff_altitude_m=6.0,
                 waypoints=[
-                    {"x": 0.0, "y": 0.0, "altitude_m": 6.0, "purpose": "origin"},
+                    {"x": 0.0, "y": 0.0, "altitude_m": 5.0, "purpose": "origin"},
                     {"x": 10.0, "y": 0.0, "altitude_m": 6.0, "purpose": "target"},
                     {"x": 10.0, "y": 0.0, "altitude_m": 6.0, "purpose": "dup"},
                     {"x": 0.0, "y": 0.0, "altitude_m": 6.0, "purpose": "home"},
@@ -291,6 +326,10 @@ def test_mission_planner_executes_without_redundant_origin_waypoints():
         )
     )
     assert final_state["status"] == "completed"
+    assert final_state["executed_results"][0]["step"] == {
+        "type": "takeoff",
+        "altitude_m": DEFAULT_TAKEOFF_ALTITUDE_M,
+    }
     assert [e["step"]["type"] for e in final_state["executed_results"]] == [
         "takeoff",
         "goto_waypoint",

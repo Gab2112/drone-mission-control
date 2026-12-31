@@ -31,16 +31,21 @@ load_dotenv()
 
 log = get_script_printer(Path(__file__))
 
+DEFAULT_TAKEOFF_ALTITUDE_M = 5.0
+
 SYSTEM_PROMPT = """You are a Drone Mission Planner in ENU frame (x=East, y=North, altitude_m=Up; Home=(0, 0, 0)).
 
 OUTPUT RULE:
-- Call ONLY the tool `submit_flight_plan`. Output NO conversational text before or after the tool call (and if returning raw JSON, output a single JSON object only).
+- Call ONLY the tool `submit_flight_plan`. Output NO conversational text before or after the tool call (if returning raw JSON, output a single JSON object only).
 
-PATH RULE:
-- Full executed path: Home(0,0,0) -> takeoff(0,0,takeoff_altitude_m) -> waypoints[...] -> return_to_base(0,0,return_altitude_m) -> land(0,0,0).
-- `waypoints` MUST contain ONLY intermediate target/detour waypoints.
-- DO NOT include Home/takeoff `(0, 0, takeoff_altitude_m)` or return `(0, 0, return_altitude_m)` in `waypoints`.
-- DO NOT emit consecutive duplicate waypoints.
+TAKEOFF & PATH RULE:
+- Takeoff to 5.0m at (0, 0) is handled AUTOMATICALLY before your waypoints.
+- Return to Home (0, 0) at `return_altitude_m` and landing are handled AUTOMATICALLY after your waypoints.
+- `waypoints` MUST contain ONLY intermediate mission/detour waypoints.
+- DO NOT include takeoff entries, Home `(0, 0)`, return entries, or consecutive duplicate waypoints in `waypoints`.
+- Every item in `waypoints` MUST include numeric fields `x`, `y`, and `altitude_m`.
+- Copy requested altitudes VERBATIM (e.g., `9m` -> `9.0`, NEVER `0.9` and NEVER copy current telemetry altitude like `0.118`).
+- Every altitude MUST stay within `[2.0, 25.0]` meters (`min_altitude_m` to `max_altitude_m`).
 
 HARD SAFETY RULES:
 1. GEOFENCE: Every point and altitude must stay inside [min_x_m, max_x_m], [min_y_m, max_y_m], [min_altitude_m, max_altitude_m].
@@ -48,12 +53,12 @@ HARD SAFETY RULES:
 3. BUILDINGS: Never climb/descend diagonally inside a building's `(center +/- half_size + safety_margin_m)` footprint. Place entry/exit waypoints outside it at `altitude_m >= safe_overflight_altitude_m`.
 4. RETRIES: On rejection, fix the colliding segment with a decisive detour and call `submit_flight_plan` again.
 
-Example `submit_flight_plan` arguments (mission: fly to (10, 0) at 6m and return):
+One-shot JSON example (mission: visit (5, 5) at 9m, then (-5, 5) at 12m, then return at 6m):
 {
-  "reasoning": "Direct east leg from (0,0,6) to (10,0,6) and back stays inside geofence and avoids all NFZs/buildings.",
-  "takeoff_altitude_m": 6.0,
+  "reasoning": "Automatic takeoff to 5.0m is prepended. Route to (5,5,9) then (-5,5,12) stays inside geofence and avoids NFZs/buildings.",
   "waypoints": [
-    {"x": 10.0, "y": 0.0, "altitude_m": 6.0, "purpose": "inspect_target"}
+    {"x": 5.0, "y": 5.0, "altitude_m": 9.0, "purpose": "inspect_north_east"},
+    {"x": -5.0, "y": 5.0, "altitude_m": 12.0, "purpose": "inspect_north_west"}
   ],
   "return_altitude_m": 6.0
 }"""
@@ -63,23 +68,22 @@ class PlannedWaypoint(BaseModel):
 
     x: float = Field(description="East coordinate in meters relative to Home.")
     y: float = Field(description="North coordinate in meters relative to Home.")
-    altitude_m: float = Field(description="Target altitude in meters above Home.")
+    altitude_m: float = Field(
+        description="Target altitude in meters above Home within [2.0, 25.0]. Copy requested altitudes verbatim."
+    )
     purpose: str = Field(default="", description="Short reason for this waypoint.")
 
 
 class FlightPlan(BaseModel):
-    """Complete round-trip flight plan validated prior to execution."""
+    """Intermediate mission waypoints and return altitude; takeoff at 5.0m is fixed in code."""
 
-    takeoff_altitude_m: float = Field(
-        default=6.0, description="Takeoff altitude in meters."
-    )
     waypoints: list[PlannedWaypoint] = Field(
         default_factory=list,
-        description="Ordered sequence of waypoints before returning to Home.",
+        description="Ordered intermediate waypoints only (NO takeoff, NO Home (0,0), NO landing).",
     )
     return_altitude_m: float = Field(
         default=6.0,
-        description="Safe altitude in meters for returning to Home (0, 0) before landing.",
+        description="Safe altitude in meters within [2.0, 25.0] for returning to Home (0, 0) before landing.",
     )
     reasoning: str = Field(default="", description="Brief route safety rationale.")
 
@@ -87,11 +91,10 @@ class FlightPlan(BaseModel):
 @tool(args_schema=FlightPlan)
 def submit_flight_plan(
     reasoning: str = "",
-    takeoff_altitude_m: float = 6.0,
     waypoints: list[PlannedWaypoint] | None = None,
     return_altitude_m: float = 6.0,
 ) -> str:
-    """Submit a complete round-trip flight plan for deterministic pre-flight validation."""
+    """Submit intermediate mission waypoints for deterministic pre-flight validation (takeoff at 5.0m is automatic)."""
     return "submitted"
 
 
@@ -198,7 +201,7 @@ def _deduplicate_waypoints(
             float(telemetry.get("altitude_m") or 0.0),
         )
         if already_airborne
-        else (0.0, 0.0, float(plan.takeoff_altitude_m))
+        else (0.0, 0.0, DEFAULT_TAKEOFF_ALTITUDE_M)
     )
     return_pos = (0.0, 0.0, float(plan.return_altitude_m))
 
@@ -236,7 +239,7 @@ def _build_execution_steps(plan: FlightPlan, telemetry: dict[str, Any]) -> list[
     steps: list[dict[str, Any]] = []
     already_airborne = bool(telemetry.get("is_armed")) and float(telemetry.get("altitude_m") or 0.0) > 0.3
     if not already_airborne:
-        steps.append({"type": "takeoff", "altitude_m": float(plan.takeoff_altitude_m)})
+        steps.append({"type": "takeoff", "altitude_m": DEFAULT_TAKEOFF_ALTITUDE_M})
     for wp in plan.waypoints:
         steps.append(
             {
@@ -312,7 +315,7 @@ def build_mission_graph(
             }
 
         log(
-            f"Proposed plan: takeoff={plan.takeoff_altitude_m}m, "
+            f"Proposed plan: takeoff={DEFAULT_TAKEOFF_ALTITUDE_M}m (fixed), "
             f"waypoints={len(plan.waypoints)}, return={plan.return_altitude_m}m"
         )
         return {
@@ -337,9 +340,9 @@ def build_mission_graph(
             feedback = (
                 f"Previous output was rejected ({parse_err}). "
                 "Return ONLY ONE valid JSON object with keys "
-                "`reasoning`, `takeoff_altitude_m`, `waypoints` "
-                "(intermediate points only, no (0,0)), `return_altitude_m`. "
-                "No extra text."
+                "`reasoning`, `waypoints` (each item MUST have numeric `x`, `y`, `altitude_m` "
+                "in [2.0, 25.0]; intermediate points only, NO takeoff and NO (0,0)), "
+                "and `return_altitude_m`. Takeoff at 5.0m is automatic. No extra text."
             )
             msg: AnyMessage = (
                 ToolMessage(tool_call_id=tool_call_id, content=feedback)
@@ -371,7 +374,9 @@ def build_mission_graph(
                         {"x": wp.x, "y": wp.y, "altitude_m": wp.altitude_m}
                         for wp in plan.waypoints
                     ],
-                    "takeoff_altitude_m": None if already_airborne else plan.takeoff_altitude_m,
+                    "takeoff_altitude_m": (
+                        None if already_airborne else DEFAULT_TAKEOFF_ALTITUDE_M
+                    ),
                     "return_altitude_m": plan.return_altitude_m,
                 },
             )
